@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DrumES - Gravacao com contagem falada (teste)</title>
+<style>
+body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#111;color:#eee}
+h1{font-size:20px;margin:0 0 12px}
+label{display:block;margin:10px 0 4px}
+input[type=number],select{width:150px;padding:8px;font-size:16px}
+button{padding:12px 16px;font-size:16px;margin:6px 6px 6px 0;border:0;border-radius:6px;background:#3a6df0;color:#fff}
+button:disabled{background:#555}
+#status{margin:14px 0;padding:10px;background:#222;border-radius:6px;min-height:22px;white-space:pre-wrap}
+.note{font-size:13px;color:#aaa;line-height:1.4}
+</style>
+</head>
+<body>
+<h1>Gravacao com contagem falada</h1>
+<p class="note">Use fone de ouvido, para o metronomo e a voz nao entrarem no microfone. Antes da primeira batida, o aparelho conta 4 tempos (com clique e voz). Toque a primeira batida no quarto tempo seguinte. Esta pagina e um teste e nao faz parte do app oficial.</p>
+
+<label>Andamento (BPM)<input id="bpm" type="number" value="80" min="40" max="200"></label>
+<label>Numero de batidas<input id="beats" type="number" value="16" min="4" max="200"></label>
+<label>Idioma da contagem
+  <select id="lang">
+    <option value="pt-BR">Portugues</option>
+    <option value="es-ES">Espanhol</option>
+    <option value="en-US">Ingles</option>
+  </select>
+</label>
+<label><input id="click" type="checkbox" checked> Metronomo (cliques) ligado</label>
+<label><input id="voz" type="checkbox" checked> Contagem falada ligada</label>
+
+<button id="start">Iniciar</button>
+<button id="stop" disabled>Parar</button>
+<button id="saveWav" disabled>Baixar audio (WAV)</button>
+<button id="saveJson" disabled>Baixar gabarito (JSON)</button>
+
+<div id="status">Pronto.</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const WORDS = {
+  'pt-BR': ['um', 'dois', 'tres', 'quatro'],
+  'es-ES': ['uno', 'dos', 'tres', 'cuatro'],
+  'en-US': ['one', 'two', 'three', 'four']
+};
+let ctx = null, stream = null, src = null, proc = null, zero = null;
+let buf = [], running = false, sr = 48000;
+let period = 0, nBeats = 0, bpm = 80, clickOn = true, vozOn = true, lang = 'pt-BR';
+let fileT0 = 0, lastWav = null, lastJson = null, stopTimer = null, voiceTimers = [];
+let startedIso = '', refBeats = [];
+
+function setStatus(t){ $('status').textContent = t; }
+
+// Clique tipo bloco de madeira: curto, agudo e com dois tons, diferente do metronomo comum.
+function clickAt(time, accent){
+  const f = accent ? 2400 : 1900;
+  const o1 = ctx.createOscillator(), g1 = ctx.createGain();
+  o1.type = 'sine';
+  o1.frequency.setValueAtTime(f, time);
+  o1.frequency.exponentialRampToValueAtTime(f * 0.6, time + 0.02);
+  g1.gain.setValueAtTime(0.6, time);
+  g1.gain.exponentialRampToValueAtTime(0.001, time + 0.025);
+  o1.connect(g1); g1.connect(ctx.destination);
+  o1.start(time); o1.stop(time + 0.03);
+
+  const o2 = ctx.createOscillator(), g2 = ctx.createGain();
+  o2.type = 'triangle';
+  o2.frequency.value = f * 1.5;
+  g2.gain.setValueAtTime(0.25, time);
+  g2.gain.exponentialRampToValueAtTime(0.001, time + 0.012);
+  o2.connect(g2); g2.connect(ctx.destination);
+  o2.start(time); o2.stop(time + 0.015);
+}
+
+function speak(word){
+  if(!('speechSynthesis' in window)) return;
+  const u = new SpeechSynthesisUtterance(word);
+  u.lang = lang;
+  u.rate = 1.0;
+  speechSynthesis.speak(u);
+}
+
+async function start(){
+  bpm = parseFloat($('bpm').value);
+  nBeats = parseInt($('beats').value, 10);
+  clickOn = $('click').checked;
+  vozOn = $('voz').checked;
+  lang = $('lang').value;
+  if(!(bpm >= 40 && bpm <= 200) || !(nBeats >= 4 && nBeats <= 200)){
+    setStatus('Confira o BPM (40 a 200) e o numero de batidas (4 a 200).');
+    return;
+  }
+  if(vozOn && !('speechSynthesis' in window)){
+    setStatus('Este navegador nao tem voz. Use so os cliques, ou tente o Chrome.');
+    return;
+  }
+  try{
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false }
+    });
+  }catch(e){
+    setStatus('Microfone nao liberado: ' + e.message);
+    return;
+  }
+
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  sr = ctx.sampleRate;
+  period = 60 / bpm;
+  startedIso = new Date().toISOString();
+
+  src = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(4096, 1, 1);
+  zero = ctx.createGain();
+  zero.gain.value = 0;
+  buf = [];
+  proc.onaudioprocess = e => {
+    if(running) buf.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+  };
+  src.connect(proc);
+  proc.connect(zero);
+  zero.connect(ctx.destination);
+
+  const captureStart = ctx.currentTime;
+  const countInStart = captureStart + 0.5;
+  const T0 = countInStart + 4 * period;
+  fileT0 = T0 - captureStart;
+
+  // Contagem de 4 tempos: cliques (precisos) e voz no mesmo instante, aproximado.
+  for(let k = 0; k < 4; k++) clickAt(countInStart + k * period, k === 0);
+  if(clickOn){
+    for(let k = 0; k < nBeats; k++) clickAt(T0 + k * period, k % 4 === 0);
+  }
+  if(vozOn){
+    const words = WORDS[lang];
+    for(let k = 0; k < 4; k++){
+      const delayMs = Math.max(0, (countInStart + k * period - ctx.currentTime) * 1000);
+      voiceTimers.push(setTimeout(() => speak(words[k]), delayMs));
+    }
+  }
+
+  refBeats = Array.from({length: nBeats}, (_, k) => fileT0 + k * period);
+  running = true;
+  $('start').disabled = true;
+  $('stop').disabled = false;
+  $('saveWav').disabled = true;
+  $('saveJson').disabled = true;
+  setStatus('Contagem... 4 tempos e depois a gravacao de ' + nBeats + ' batidas a ' + bpm + ' BPM.');
+
+  const endDelay = (fileT0 + (nBeats + 1) * period) * 1000;
+  stopTimer = setTimeout(stop, endDelay);
+}
+
+function concat(chunks){
+  let n = 0;
+  for(const c of chunks) n += c.length;
+  const out = new Float32Array(n);
+  let o = 0;
+  for(const c of chunks){ out.set(c, o); o += c.length; }
+  return out;
+}
+
+function detectOnsets(x){
+  const win = Math.max(1, Math.round(0.005 * sr));
+  const rms = [];
+  for(let i = 0; i + win <= x.length; i += win){
+    let s = 0;
+    for(let j = 0; j < win; j++) s += x[i + j] * x[i + j];
+    rms.push(Math.sqrt(s / win));
+  }
+  const sorted = rms.slice().sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)] || 0;
+  const thr = Math.max(0.02, 4 * median);
+  const onsets = [];
+  let last = -1;
+  for(let i = 1; i < rms.length; i++){
+    if(rms[i] > thr && rms[i - 1] <= thr){
+      const t = (i * win) / sr;
+      if(last < 0 || t - last > 0.05){ onsets.push(t); last = t; }
+    }
+  }
+  return { onsets, threshold: thr, noiseMedian: median };
+}
+
+function encodeWav(samples, rate){
+  const n = samples.length;
+  const ab = new ArrayBuffer(44 + n * 2);
+  const v = new DataView(ab);
+  const w = (o, s) => { for(let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVE');
+  w(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  w(36, 'data'); v.setUint32(40, n * 2, true);
+  for(let i = 0, o = 44; i < n; i++, o += 2){
+    const s = Math.max(-1, Math.min(1, samples[i]));
+    v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+  }
+  return new Blob([ab], { type: 'audio/wav' });
+}
+
+function stop(){
+  if(!running) return;
+  running = false;
+  clearTimeout(stopTimer);
+  voiceTimers.forEach(clearTimeout); voiceTimers = [];
+  if('speechSynthesis' in window) speechSynthesis.cancel();
+  try{ proc.disconnect(); src.disconnect(); zero.disconnect(); }catch(e){}
+  stream.getTracks().forEach(t => t.stop());
+
+  const x = concat(buf);
+  const det = detectOnsets(x);
+  const stamp = startedIso.replace(/[:.]/g, '-');
+
+  lastWav = { blob: encodeWav(x, sr), name: 'teste_contagem_' + stamp + '.wav' };
+  lastJson = {
+    versao_protocolo: 'teste-contagem-1',
+    iniciado_em_utc: startedIso,
+    aparelho_userAgent: navigator.userAgent,
+    taxa_amostragem_hz: sr,
+    duracao_s: +(x.length / sr).toFixed(3),
+    bpm: bpm,
+    batidas: nBeats,
+    metronomo_ligado: clickOn,
+    contagem_falada: vozOn,
+    idioma_contagem: lang,
+    tempo_zero_no_arquivo_s: +fileT0.toFixed(4),
+    gabarito_batidas_s: refBeats.map(t => +t.toFixed(4)),
+    onsets_detectados_preliminar: det.onsets.map(t => +t.toFixed(4)),
+    limiar_deteccao: +det.threshold.toFixed(5),
+    mediana_ruido: +det.noiseMedian.toFixed(5),
+    avisos: [
+      'Voz e cliques da contagem nao sao sincronizados com precisao; o gabarito usa so os cliques da contagem e as batidas.',
+      'Onsets detectados sao preliminares, por energia; nao sao rotulos validados.',
+      'Teste: nao usar para medir desempenho da captacao.'
+    ]
+  };
+
+  $('start').disabled = false;
+  $('stop').disabled = true;
+  $('saveWav').disabled = false;
+  $('saveJson').disabled = false;
+  setStatus('Gravacao encerrada. ' + (x.length / sr).toFixed(1) + ' s, ' + det.onsets.length + ' onsets (preliminar) para ' + refBeats.length + ' batidas.\nBaixe o audio e o gabarito.');
+  try{ ctx.close(); }catch(e){}
+}
+
+function download(blob, name){
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+
+$('start').onclick = start;
+$('stop').onclick = stop;
+$('saveWav').onclick = () => { if(lastWav) download(lastWav.blob, lastWav.name); };
+$('saveJson').onclick = () => {
+  if(lastJson){
+    const name = 'gabarito_contagem_' + startedIso.replace(/[:.]/g, '-') + '.json';
+    download(new Blob([JSON.stringify(lastJson, null, 2)], { type: 'application/json' }), name);
+  }
+};
+</script>
+</body>
+</html>
